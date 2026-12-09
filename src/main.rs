@@ -15,7 +15,8 @@
 //!
 //! Environment: `DATABASE_URL` (required); `KAFKA_BROKERS` (localhost:9092); `CONSUMER_GROUP`
 //! (recon); `EVENT_PARTITIONS` (24); `RUN_GRACE_SECS` (3600); `RUN_LEASE_SECS` (30);
-//! `ORPHAN_EVENT_TTL_SECS` (86400); ingest: `RAW_STORE_DIR` (./raw-store), `CHUNK_LINES`
+//! `ORPHAN_EVENT_TTL_SECS` (86400); consume: `CONSUMER_BATCH` (500, 1..=10000 records per
+//! transaction), `CONSUMER_BATCH_MS` (100, 1..=10000); ingest: `RAW_STORE_DIR` (./raw-store), `CHUNK_LINES`
 //! (1000..=100000), `MAX_REJECTED_LINE_BPS` (0..=500). Re-running an ingest resumes it.
 //! serve: `API_ADDR` (127.0.0.1:8080), `API_TOKENS` (required, see `api::parse_tokens`),
 //! `IDEMPOTENCY_TTL_SECS` (604800, 1d..=30d), plus the ingest and run settings above.
@@ -124,7 +125,19 @@ async fn run() -> Result<ExitCode, String> {
             let ttl = TimeDelta::seconds(setting("ORPHAN_EVENT_TTL_SECS", 86_400)?);
             let cfg = ContractConfig::defaults();
             cfg.validate()?;
-            kafka::consume(&brokers, &group, &pool, &cfg, ttl)
+            let batching = kafka::Batching {
+                max: usize::try_from(setting("CONSUMER_BATCH", 500)?)
+                    .ok()
+                    .filter(|n| *n <= 10_000)
+                    .ok_or("CONSUMER_BATCH must be in 1..=10000")?,
+                wait: Duration::from_millis(
+                    u64::try_from(setting("CONSUMER_BATCH_MS", 100)?)
+                        .ok()
+                        .filter(|n| *n <= 10_000)
+                        .ok_or("CONSUMER_BATCH_MS must be in 1..=10000")?,
+                ),
+            };
+            kafka::consume(&brokers, &group, &pool, &cfg, ttl, batching)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(ExitCode::SUCCESS)

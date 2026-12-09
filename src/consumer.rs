@@ -1,9 +1,13 @@
 //! `payments.events` consumer core (docs/PLAN.md §3.2, §3.4, §5.1), without Kafka.
 //!
-//! `handle` turns one record into exactly one Postgres transaction: dedupe, validate, then
-//! store / park / DLQ (through the outbox), plus the partition watermark. The caller commits
-//! the Kafka offset only after `handle` returns `Ok`. An `Err` is always transient (database
-//! down, timeout): the caller retries the same record and never sends it to the DLQ.
+//! `handle_batch` turns a run of records from one partition into one Postgres transaction:
+//! per record, dedupe, validate, then store / park / DLQ (through the outbox); then the
+//! partition watermark once. Records are handled in offset order on the same transaction, so
+//! each one sees what the earlier ones wrote, and gets the outcome it would get alone. The
+//! caller commits the Kafka offset only after `Ok`. An `Err` is always transient (database
+//! down, timeout): nothing was committed, the caller retries the whole batch, never DLQs.
+//! ponytail: no SAVEPOINT per record. A permanent outcome is decided before a record writes
+//! anything, so a failed statement can only be a database error, which aborts the batch.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{Value, json};
@@ -41,12 +45,43 @@ pub enum Handled {
     Dlq(&'static str),
 }
 
+/// One record in its own transaction.
 pub async fn handle(
     pool: &PgPool,
     cfg: &ContractConfig,
     m: &Msg<'_>,
 ) -> Result<Handled, sqlx::Error> {
+    Ok(handle_batch(pool, cfg, std::slice::from_ref(m), false).await?[0])
+}
+
+/// Records of one partition, in offset order, in one transaction. `eof`: the last record is
+/// the partition's end, so the watermark is marked caught up (§3.5.2).
+pub async fn handle_batch(
+    pool: &PgPool,
+    cfg: &ContractConfig,
+    batch: &[Msg<'_>],
+    eof: bool,
+) -> Result<Vec<Handled>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let mut out = Vec::with_capacity(batch.len());
+    let mut max_at = None;
+    for m in batch {
+        let (handled, occurred_at) = one(&mut tx, cfg, m).await?;
+        out.push(handled);
+        max_at = max_at.max(occurred_at);
+    }
+    if let Some(last) = batch.last() {
+        watermark(&mut tx, last, max_at, eof).await?;
+    }
+    tx.commit().await?;
+    Ok(out)
+}
+
+async fn one(
+    tx: &mut PgConnection,
+    cfg: &ContractConfig,
+    m: &Msg<'_>,
+) -> Result<(Handled, Option<DateTime<Utc>>), sqlx::Error> {
     let sha: [u8; 32] = Sha256::digest(m.payload).into();
     // Read leniently so even an invalid record can be deduped by its id.
     let event_id = serde_json::from_slice::<Value>(m.payload)
@@ -74,15 +109,13 @@ pub async fn handle(
             } else {
                 // Keep the processed_events row of the first version untouched.
                 dlq(
-                    &mut tx,
+                    tx,
                     m,
                     "conflicting_duplicate",
                     "same event_id, different content",
                 )
                 .await?;
-                watermark(&mut tx, m, None).await?;
-                tx.commit().await?;
-                return Ok(Handled::Dlq("conflicting_duplicate"));
+                return Ok((Handled::Dlq("conflicting_duplicate"), None));
             }
         }
         _ => {
@@ -93,10 +126,10 @@ pub async fn handle(
             };
             match contract::validate(&rec, cfg) {
                 Err(Rejection { reason, detail }) => {
-                    dlq(&mut tx, m, reason, &detail).await?;
+                    dlq(tx, m, reason, &detail).await?;
                     (Handled::Dlq(reason), None)
                 }
-                Ok(ev) => (accept(&mut tx, cfg, m, &ev).await?, Some(ev.occurred_at)),
+                Ok(ev) => (accept(tx, cfg, m, &ev).await?, Some(ev.occurred_at)),
             }
         }
     };
@@ -119,9 +152,7 @@ pub async fn handle(
         .execute(&mut *tx)
         .await?;
     }
-    watermark(&mut tx, m, occurred_at).await?;
-    tx.commit().await?;
-    Ok(handled)
+    Ok((handled, occurred_at))
 }
 
 /// A valid event: park it if its root is unknown, else store it and, for a capture,
@@ -406,19 +437,21 @@ async fn watermark(
     tx: &mut PgConnection,
     m: &Msg<'_>,
     occurred_at: Option<DateTime<Utc>>,
+    eof: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO consumer_watermarks (topic, kafka_partition, max_occurred_at, committed_offset)
-         VALUES ($1, $2, $3, $4)
+        "INSERT INTO consumer_watermarks (topic, kafka_partition, max_occurred_at, committed_offset, caught_up)
+         VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (topic, kafka_partition) DO UPDATE SET
              max_occurred_at  = GREATEST(consumer_watermarks.max_occurred_at, EXCLUDED.max_occurred_at),
              committed_offset = GREATEST(consumer_watermarks.committed_offset, EXCLUDED.committed_offset),
-             caught_up        = false",
+             caught_up        = EXCLUDED.caught_up",
     )
     .bind(EVENTS_TOPIC)
     .bind(m.partition)
     .bind(occurred_at)
     .bind(m.offset + 1)
+    .bind(eof)
     .execute(&mut *tx)
     .await?;
     Ok(())

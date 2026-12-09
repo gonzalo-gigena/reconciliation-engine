@@ -2,7 +2,7 @@
 
 Source design: "Reconciliation Engine, Step by Step" artifact.
 Target: millions of transactions/day, Rust, Postgres, Kafka.
-Status: Phases 0–6 implemented on branch `feat/recon-engine`; Phase 7 scaled down locally (`scripts/chaos.sh`). Next: consumer throughput, then Phase 7 at full scale on staging.
+Status: Phases 0–6 implemented on branch `feat/recon-engine`; Phase 7 scaled down locally (`scripts/chaos.sh`); consumer batching done (~870 records/s with one consumer). Next: Phase 7 at full scale on staging.
 
 **Decisions (2026-12-08):**
 - Currency is USD only.
@@ -17,7 +17,7 @@ Status: Phases 0–6 implemented on branch `feat/recon-engine`; Phase 7 scaled d
 - A provider's ruleset version is its number of `match_rules` rows. Rows are append-only, and a run uses the first N rows. Migration 0004 seeds the four default rules for `CARD_PROCESSOR`.
 - Expected-file SLA (§3.5.1) is simplified to "a settlement file is loaded". The `file_missing` alert comes in Phase 6.
 - A redrive is marked by a Kafka header (`x-redrive`). A plain redelivery of a DLQ'd event is a duplicate; only a redrive retries it. Redrive keeps the original key and broker timestamp.
-- A transient DB error retries the record inline, which pauses every partition the instance owns.
+- A transient DB error retries the record inline (since 2026-12-09: the whole batch), which pauses every partition the instance owns.
 - Run exceptions belong to one group: the payment's date if there is a payment, otherwise the line's. A match in a neighbouring day cancels the other group's open exception.
 - Late *settlement lines* for a closed day are not handled yet (only late events are).
 
@@ -44,9 +44,19 @@ Status: Phases 0–6 implemented on branch `feat/recon-engine`; Phase 7 scaled d
 - `scripts/chaos.sh` uses existing tools instead of new code: `rpk topic produce` for load (from `recon simulate --out`), `docker compose restart` and `kill -9` for faults, and SQL fingerprints for the comparison. Records are produced once, so the clean run and the faulted run read identical bytes, offsets and broker timestamps.
 - Faults: a consumer SIGKILLed at 15 %, a broker restart at 35 %, a Postgres restart at 55 %, both consumers SIGKILLed at 75 %. Two consumers share the group, so rebalances are covered.
 - Result with `N=5000` (5,523 records, 23 invalid): **identical end state** across transactions, processed events, pending events, DLQ and exceptions. No loss, no duplicates.
-- **Finding: one consumer handles ~400 records/s**, below the 600 msg/s design peak (§2), because each record is its own transaction. Batching several records per transaction (per partition, one watermark update) is the fix to make before the full run.
-- Finding: after a SIGKILL its partitions are idle for ~45 s (the group session timeout). Lower `session.timeout.ms` if the 60 s lag target needs headroom.
+- **Finding: one consumer handles ~400 records/s**, below the 600 msg/s design peak (§2), because each record is its own transaction. Fixed by batching (below).
+- Finding: after a SIGKILL its partitions are idle for ~45 s (the group session timeout). Fixed: 10 s (below).
 - Not covered locally: a real Postgres failover (needs a replica), 5 M transactions at 10× peak, the 60 s lag target, settlement ingest under faults. These need staging.
+
+**Consumer batching (2026-12-09):**
+- The consumer buffers records per partition and handles each partition's run as **one transaction** (`consumer::handle_batch`). A batch closes at `CONSUMER_BATCH` records (500) or `CONSUMER_BATCH_MS` (100 ms) after the first buffered record, whichever comes first, and at partition EOF. One deadline covers the whole buffer, so a batch can close early but never late. The Kafka offset (last + 1) is committed after the transaction commits.
+- Records run in offset order through the same per-record code as before, on the same transaction, so each sees what the earlier ones wrote. Records that affect each other (same `event_id` twice, same `payment_id` with other content, a refund parked and then released by a later capture, the over-refund sum) get the outcome they got one at a time. `tests/events.rs` checks this by running the same records batched and one by one and comparing outcomes and end state.
+- No SAVEPOINT per record. A permanent outcome (DLQ, duplicate) is decided before that record writes anything, so a failing statement can only be a database error. That rolls back the whole batch, which is retried with backoff; nothing is committed and nothing goes to the DLQ. A record that fails every time stalls its batch, as it stalled its partition before.
+- The watermark (`committed_offset`, `max_occurred_at`, `caught_up`) is written once per batch in the same transaction. A batch that ends at partition EOF sets `caught_up = true` itself, so a separate EOF update can't be overwritten by a late batch.
+- **Found while measuring:** the 15 s consumer-lag check (Phase 6) ran `fetch_watermarks` for every owned partition inside the consume loop. Each call waits ~0.5 s behind in-flight fetches, so consumption stopped for ~12 s every 15 s. That stall, as much as one transaction per record, caused the ~400/s. The check now runs as a separate task, one at a time.
+- **Found while running `N=50000`:** the simulator's reference `REF-sim-<day>-<i>` normalizes to a 13+ digit run once `i ≥ 10000`, and ~10 % of those pass Luhn, so 4,401 valid records went to the DLQ as `pan_detected`. Dashes in the reference are now `X`.
+- Result: `N=50000 scripts/chaos.sh` (55,023 records) **PASS**; clean run **774 records/s** as the script reports it (wall time including startup), ~870/s steady state. Per batch of 500: ~570 ms of database time, mostly round trips (about 8 statements per record).
+- `session.timeout.ms` is **10 s** (was librdkafka's 45 s default), so a killed consumer's partitions move after ~10 s, well inside the 60 s lag target. Heartbeats run on librdkafka's own thread, so a long batch or DB retry doesn't trigger it; `max.poll.interval.ms` (300 s) covers a stuck loop. Redpanda's minimum is 6 s.
 
 ---
 
@@ -273,7 +283,7 @@ Watermarks live in `consumer_watermarks(partition, max_occurred_at, committed_of
 - **Redaction.** Before writing to the DLQ, PAN-like values are replaced with `sha256:<hash> last4:<1234>`.
 - **Redrive.** `recon redrive --reason X --since T` re-publishes from the DLQ outbox history. For those `event_id`s, the consumer treats `outcome = dlq` as "allowed to retry".
 - **Producer settings:** `acks=all`, `enable.idempotence=true`, `compression.type=zstd`.
-- **Consumer settings:** `enable.auto.commit=false`. The offset is committed after the database transaction. (`read_committed` was dropped: without transactional producers it does nothing.)
+- **Consumer settings:** `enable.auto.commit=false`, `session.timeout.ms=10000`. Records are handled in per-partition batches, one transaction each, and the offset is committed after that transaction. (`read_committed` was dropped: without transactional producers it does nothing.)
 - **Relay:** multiple instances may run. Each claims outbox rows with `FOR UPDATE SKIP LOCKED`. Delivery is at-least-once, so downstream consumers deduplicate on `adjustment_id` or on `provider:business_date`. That requirement is part of the contract.
 - **Matching work queue:** a Postgres `runs` table, not Kafka.
   - Columns: `run_id`, `provider`, `business_date`, `ruleset_version`, `input_fingerprint`, `status`, `lease_until`, `fencing_token`.
@@ -354,6 +364,8 @@ Dependencies: `tokio`, `axum`, `sqlx`, `rdkafka` (`cmake-build`), `serde`/`serde
 | `CHUNK_LINES` | `10000` | `1000 ..= 100000` |
 | `MAX_REJECTED_LINE_BPS` | `10` (0.1 %) | `0 ..= 500` |
 | `ORPHAN_EVENT_TTL` | `24h` | `1h ..= 7d` |
+| `CONSUMER_BATCH` | `500` records per transaction | `1 ..= 10000` |
+| `CONSUMER_BATCH_MS` | `100` (ms after the first buffered record) | `1 ..= 10000` |
 | `RUN_GRACE` | `2h` | `0 ..= 24h` |
 | `RUN_LEASE` | `5m` | `1m ..= 30m` |
 | `IDEMPOTENCY_TTL` | `7d` | `1d ..= 30d` |

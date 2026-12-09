@@ -32,7 +32,9 @@ fn event(event_type: &str, id: &str, root: Option<&str>, amount: i64, at: DateTi
         "amount_cents": amount,
         "currency": "USD",
         "provider": "CARD_PROCESSOR",
-        "reference": format!("REF-{}", root.unwrap_or(id)),
+        // Dashes become letters: normalization drops `-`, and `<day><i>` would be a 13+ digit
+        // run that the PAN scan flags (§3.1) once i ≥ 10000.
+        "reference": format!("REF-{}", root.unwrap_or(id).replace('-', "X")),
         "merchant_id": "m_1",
         "occurred_at": at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     });
@@ -225,5 +227,7 @@ mod tests {
             .rposition(|m| m.payload.contains("refunded"))
             .unwrap();
         assert!(v[last_refund + 1].payload.contains("captured"));
+        // Ids with 5+ digits must not look like PANs.
+        assert!(valid(20_000, day()).iter().all(|m| check(m).is_ok()));
     }
 }

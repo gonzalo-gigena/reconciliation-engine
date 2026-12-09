@@ -88,6 +88,42 @@ impl Db {
         };
         consumer::handle(&self.pool, cfg, &m).await.unwrap()
     }
+
+    /// Delivers `recs` on partition 0, offsets 0.., as one batch.
+    async fn batch(&self, pool: &PgPool, recs: &[&Rec]) -> Result<Vec<Handled>, sqlx::Error> {
+        let msgs: Vec<Msg<'_>> = recs
+            .iter()
+            .zip(0..)
+            .map(|(r, offset)| Msg {
+                partition: 0,
+                offset,
+                key: Some(&r.key),
+                payload: r.payload.as_bytes(),
+                timestamp: r.at,
+                redrive: false,
+            })
+            .collect();
+        consumer::handle_batch(pool, &self.cfg, &msgs, true).await
+    }
+
+    /// Everything the consumer decides, minus ids it generates itself.
+    async fn fingerprint(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT payment_id || ':' || event_type || ':' || amount_cents FROM transactions",
+            "SELECT event_id || ':' || outcome FROM processed_events",
+            "SELECT event_id::text FROM pending_events",
+            "SELECT (payload->>'reason_code') || '@' || (payload->>'source_offset') FROM outbox",
+            "SELECT category || ':' || payment_id || ':' || difference_cents FROM exceptions",
+            "SELECT committed_offset || ':' || max_occurred_at FROM consumer_watermarks",
+        ] {
+            let mut rows: Vec<String> =
+                sqlx::query_scalar(sql).fetch_all(&self.pool).await.unwrap();
+            rows.sort();
+            out.push(rows.join(","));
+        }
+        out
+    }
 }
 
 struct Rec {
@@ -628,5 +664,138 @@ async fn rerun_supersedes_then_close_is_final_and_late_events_go_to_the_open_day
         runs::schedule(&db.pool, &s).await.unwrap().is_empty(),
         "closed groups never run again"
     );
+    db.drop().await;
+}
+
+/// Records of one batch that affect each other get the outcome they get one by one.
+#[tokio::test]
+async fn a_batch_matches_one_record_at_a_time() {
+    let Some(a) = Db::new().await else { return };
+    let b = Db::new().await.unwrap();
+    let c1 = capture("p1", 1000);
+    let c1_tampered = Rec {
+        payload: c1.payload.replace("1000", "1001"),
+        key: c1.key.clone(),
+        at: c1.at,
+    };
+    let c1_retry = capture("p1", 1000); // new event_id, same content
+    let c2 = capture("p2", 1000);
+    let c2_conflict = capture("p2", 999);
+    let r3 = refund("r3", "p3", 400);
+    let c3 = capture("p3", 1000);
+    let c4 = capture("p4", 1000);
+    let r4a = refund("r4a", "p4", 600);
+    let r4b = refund("r4b", "p4", 600);
+    let bad = &simulate::invalid(day())[0];
+    let bad = Rec {
+        key: bad.key.clone(),
+        payload: bad.payload.clone(),
+        at: bad.timestamp,
+    };
+    let recs = [
+        &c1,
+        &c1,
+        &c1_retry,
+        &c1_tampered,
+        &c2,
+        &c2_conflict,
+        &r3,
+        &c3,
+        &c4,
+        &r4a,
+        &r4b,
+        &bad,
+    ];
+    let one_by_one = {
+        let mut v = Vec::new();
+        for (r, offset) in recs.iter().zip(0..) {
+            v.push(b.send(r, offset).await);
+        }
+        v
+    };
+    let batched = a.batch(&a.pool, &recs).await.unwrap();
+    assert_eq!(batched, one_by_one);
+    assert_eq!(
+        &batched[..11],
+        [
+            Handled::Stored,
+            Handled::Duplicate,
+            Handled::Duplicate,
+            Handled::Dlq("conflicting_duplicate"),
+            Handled::Stored,
+            Handled::Dlq("conflicting_duplicate"),
+            Handled::Parked,
+            Handled::Stored,
+            Handled::Stored,
+            Handled::Stored,
+            Handled::Stored,
+        ]
+    );
+    assert!(matches!(batched[11], Handled::Dlq(_)));
+    assert_eq!(a.fingerprint().await, b.fingerprint().await);
+    // The parked refund was released by the capture later in the batch.
+    assert_eq!(a.count("SELECT count(*) FROM pending_events").await, 0);
+    assert_eq!(
+        a.count("SELECT count(*) FROM transactions WHERE payment_id = 'r3'")
+            .await,
+        1
+    );
+    // The over-refund check saw the earlier refund of the same batch.
+    assert_eq!(
+        a.count("SELECT difference_cents FROM exceptions WHERE category = 'over_refund' AND payment_id = 'r4b'")
+            .await,
+        -200
+    );
+    // One watermark write: last offset + 1, caught up because the batch ended at EOF.
+    assert_eq!(
+        a.count("SELECT committed_offset FROM consumer_watermarks WHERE caught_up")
+            .await,
+        12
+    );
+    a.drop().await;
+    b.drop().await;
+}
+
+/// A database error mid-batch commits nothing and DLQs nothing; the retry gives the outcomes.
+#[tokio::test]
+async fn a_transient_error_retries_the_whole_batch() {
+    let Some(db) = Db::new().await else { return };
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let opts: PgConnectOptions = url.parse().unwrap();
+    let slow = PgPool::connect_with(
+        opts.database(&db.name)
+            .options([("statement_timeout", "300")]),
+    )
+    .await
+    .unwrap();
+    let c = capture("p1", 1000);
+    let bad = &simulate::invalid(day())[0];
+    let bad = Rec {
+        key: bad.key.clone(),
+        payload: bad.payload.clone(),
+        at: bad.timestamp,
+    };
+    // The watermark update, the batch's last statement, times out behind this lock.
+    let mut lock = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE consumer_watermarks IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    assert!(db.batch(&slow, &[&c, &bad]).await.is_err());
+    lock.rollback().await.unwrap();
+    for table in [
+        "transactions",
+        "processed_events",
+        "outbox",
+        "consumer_watermarks",
+    ] {
+        let n = db.count(&format!("SELECT count(*) FROM {table}")).await;
+        assert_eq!(n, 0, "{table}");
+    }
+    let handled = db.batch(&slow, &[&c, &bad]).await.unwrap();
+    assert_eq!(handled[0], Handled::Stored);
+    assert!(matches!(handled[1], Handled::Dlq(_)));
+    assert_eq!(db.count("SELECT count(*) FROM outbox").await, 1);
+    slow.close().await;
     db.drop().await;
 }
