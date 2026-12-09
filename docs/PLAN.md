@@ -2,7 +2,7 @@
 
 Source design: "Reconciliation Engine, Step by Step" artifact.
 Target: millions of transactions/day, Rust, Postgres, Kafka.
-Status: Phases 0–5 implemented on branch `feat/recon-engine`. Next: Phase 6 (metrics, health, alerts).
+Status: Phases 0–6 implemented on branch `feat/recon-engine`. Next: Phase 7 (load and chaos).
 
 **Decisions (2026-12-08):**
 - Currency is USD only.
@@ -29,6 +29,16 @@ Status: Phases 0–5 implemented on branch `feat/recon-engine`. Next: Phase 6 (m
 - `rematch` queues a run of the exception's group with the current rules (`409 group_closed` on a closed day). The exception stays open until that run replaces it.
 - A row lock and a sum must be separate statements: under READ COMMITTED, a subquery in the `FOR UPDATE` statement reads the snapshot from before the lock wait. Both the remaining-amount check and rule version bumps lock first, then read.
 - `/readyz` checks Postgres only; the API process never talks to Kafka (its writes go through the outbox). `/metrics` comes in Phase 6. The OpenAPI document is served at `/api/v1/openapi.json`.
+
+**Phase 6 decisions (2026-12-09):**
+- Every metric is read from Postgres at scrape time (`GET /metrics` on the API process), so one scrape covers the whole system. A dead consumer or relay shows up as stale numbers, not as a missing series. Ages use the database clock, the same clock that stamped the rows, so host clock skew cannot fire or hide an alert.
+- Alerts are evaluated in Rust by a pure function (`metrics::alerts`) and exported as `recon_alert{alert,...} 1`. Prometheus needs one routing rule (`recon_alert == 1`). This keeps thresholds unit-tested with `cargo test` instead of `promtool`.
+- Consumer lag is in messages: every 15 s the consumer records each owned partition's broker high-water mark (`consumer_watermarks.high_water_offset`), and lag is that minus the committed offset. If the check goes stale (`consumer_stale`), the lag number is not trusted.
+- File SLA: a provider is expected to send a settlement file every day from its first file on, due `FILE_SLA_SECS` after the end of the day. A provider that never sent a file is not tracked.
+- Match-rate drop: the latest reconciled day against the mean of up to 7 earlier days; it needs at least 3 earlier days. A day without transactions is skipped, not counted as 0 %.
+- An `outbox_stuck` alert was added (oldest unpublished row): the DLQ and ledger adjustments both depend on the relay.
+- No in-process latency histograms yet, so no file uses floats. They come with the `metrics` crate when a latency SLO exists.
+- `recon maintain` (run daily) deletes `processed_events` older than 14 days and expired `idempotency_keys` in batches of 10k. It also creates monthly partitions of `transactions` and `settlement_lines` for the next 2 months. The current month is never created, because the DEFAULT partition may already hold its rows; data from before the first run stays in DEFAULT.
 
 ---
 
@@ -314,7 +324,7 @@ Rules for `adjust`:
 | 3 ✅ | Ingest: raw store (local now; encryption comes with the bucket), sha256, revisions and supersede, chunked `UNNEST` insert with checkpoint, trailer check, `rejected_lines` turned into exceptions, first adapter | Duplicate file; truncated file; kill and resume; corrected-file revision supersedes and re-queues the run; `net ≠ gross − fee` is rejected |
 | 4 ✅ | Kafka: `simulate` (valid plus every invalid case), consumer (validate → DB or DLQ through the outbox, pending events, watermarks), `runs` worker with lease and fencing, relay, `redrive` | Duplicate delivery; business-key duplicate with a new `event_id`; poison message; key mismatch; refund before capture; orphan TTL; crash between DB and commit; DLQ publish failure; redrive; **worker killed or lease lost mid-run (zombie commit rejected)**; run deferred while lag is high; late event after day close |
 | 5 ✅ | HTTP API (`axum`) and OpenAPI, auth roles, idempotency store | OpenAPI contract tests; same key + same body replays; same key + different body gives `422`; concurrent same key gives `409`; two partial adjustments cannot exceed the remaining amount |
-| 6 | Metrics, health checks, alerts (file SLA, DLQ rate, consumer lag, watermark age, match-rate drop, open-exception amount) | `/metrics` scrape test; alert rules unit-tested |
+| 6 ✅ | Metrics, health checks, alerts (file SLA, DLQ rate, consumer lag, watermark age, match-rate drop, open-exception amount) | `/metrics` scrape test; alert rules unit-tested |
 | 7 | Load and chaos: 5 M synthetic txns plus a 1 M-line file at 10× peak, with a broker restart, Postgres failover and consumer kills during the run | Lag stays under 60 s; groups close within the SLA; final state equals a run without faults (no lost or duplicated rows) |
 
 Dependencies: `tokio`, `axum`, `sqlx`, `rdkafka` (`cmake-build`), `serde`/`serde_json`, `uuid` (v5, v7), `chrono`, `sha2`, `csv`, `utoipa`, `metrics` + `metrics-exporter-prometheus`, `tracing`, `thiserror`. Dev-only: `proptest`, `testcontainers`.
@@ -339,6 +349,14 @@ Dependencies: `tokio`, `axum`, `sqlx`, `rdkafka` (`cmake-build`), `serde`/`serde
 | `RUN_GRACE` | `2h` | `0 ..= 24h` |
 | `RUN_LEASE` | `5m` | `1m ..= 30m` |
 | `IDEMPOTENCY_TTL` | `7d` | `1d ..= 30d` |
+| `FILE_SLA_SECS` | `43200` (12 h after the end of the day) | positive |
+| `ALERT_DLQ_PER_HOUR` | `50` | positive |
+| `ALERT_CONSUMER_LAG` | `36000` messages (60 s at the 600 msg/s peak) | positive |
+| `ALERT_CONSUMER_STALE_SECS` | `300` | positive |
+| `ALERT_WATERMARK_AGE_SECS` | `3600` | positive |
+| `ALERT_MATCH_RATE_DROP_BPS` | `500` | positive |
+| `ALERT_OPEN_EXCEPTION_CENTS` | `1000000` ($10k) per provider | positive |
+| `ALERT_OUTBOX_AGE_SECS` | `300` | positive |
 
 Invalid settings make startup fail.
 

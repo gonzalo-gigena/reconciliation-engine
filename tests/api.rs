@@ -78,6 +78,7 @@ impl Db {
             contract: ContractConfig::defaults(),
             tokens: tokens(),
             idempotency_ttl_secs: 604_800,
+            thresholds: recon::metrics::Thresholds::defaults(),
         };
         Some(Self {
             pool,
@@ -670,6 +671,7 @@ async fn openapi_documents_every_route() {
         ("/api/v1/match-rules/{id}/versions", "post", "201"),
         ("/healthz", "get", "200"),
         ("/readyz", "get", "200"),
+        ("/metrics", "get", "200"),
     ];
     for (p, m, s) in routes {
         assert!(
@@ -679,5 +681,164 @@ async fn openapi_documents_every_route() {
     }
     assert_eq!(spec["paths"].as_object().unwrap().len(), routes.len());
     assert!(spec["components"]["schemas"]["ErrorEnvelope"].is_object());
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn metrics_scrape_reports_numbers_and_alerts() {
+    let Some(db) = Db::new().await else { return };
+    // The database clock, as the snapshot uses it.
+    let today: NaiveDate = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let seed = [
+        // Partition 0: 50 000 behind, newest event 2 h old.
+        "INSERT INTO consumer_watermarks (topic, kafka_partition, max_occurred_at, committed_offset,
+             high_water_offset, high_water_at)
+         VALUES ('payments.events', 0, now() - interval '2 hours', 100, 50100, now())",
+        // 60 DLQ records in the last hour, plus one unpublished row 70 min old.
+        "INSERT INTO outbox (topic, msg_key, payload, published_at)
+         SELECT 'payments.events.dlq', 'k', '{\"reason_code\": \"amount_too_large\"}', now()
+         FROM generate_series(1, 60)",
+        "INSERT INTO outbox (topic, msg_key, payload, created_at)
+         VALUES ('recon.day-closed', 'k', '{}', now() - interval '70 minutes')",
+        "INSERT INTO exceptions (category, provider, business_date, difference_cents)
+         VALUES ('amount_mismatch', 'ACH', '2026-12-08', -2000000)",
+    ];
+    for sql in seed {
+        sqlx::query(sql).execute(&db.pool).await.unwrap();
+    }
+    // The provider's only file is 5 days old, so the days after it are missing.
+    sqlx::query(
+        "INSERT INTO source_files (provider, txn_date, file_kind, revision, sha256, storage_uri, status)
+         VALUES ('CARD_PROCESSOR', $1, 'settlement', 1, decode(repeat('ab', 32), 'hex'), 'file:///x', 'loaded')",
+    )
+    .bind(today - TimeDelta::days(5))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let res = db
+        .app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
+    let text =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let missing_day = today - TimeDelta::days(2);
+    for want in [
+        "recon_consumer_lag_messages{partition=\"0\"} 50000\n".to_owned(),
+        "recon_dlq_records_total{reason=\"amount_too_large\"} 60\n".into(),
+        "recon_open_exception_cents{provider=\"ACH\"} 2000000\n".into(),
+        "recon_outbox_unpublished 1\n".into(),
+        format!(
+            "recon_settlement_file_missing{{provider=\"CARD_PROCESSOR\",business_date=\"{missing_day}\"}} 1\n"
+        ),
+        "recon_alert{alert=\"consumer_lag\",partition=\"0\"} 1\n".into(),
+        "recon_alert{alert=\"watermark_age\",partition=\"0\"} 1\n".into(),
+        "recon_alert{alert=\"dlq_rate\"} 1\n".into(),
+        "recon_alert{alert=\"open_exception_amount\",provider=\"ACH\"} 1\n".into(),
+        "recon_alert{alert=\"outbox_stuck\"} 1\n".into(),
+        format!(
+            "recon_alert{{alert=\"file_missing\",provider=\"CARD_PROCESSOR\",business_date=\"{missing_day}\"}} 1\n"
+        ),
+    ] {
+        assert!(text.contains(&want), "missing {want:?} in\n{text}");
+    }
+    // The day of the file itself is not missing.
+    let file_day = today - TimeDelta::days(5);
+    assert!(!text.contains(&format!("business_date=\"{file_day}\"")));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn maintain_purges_and_adds_partitions() {
+    let Some(db) = Db::new().await else { return };
+    for sql in [
+        "INSERT INTO processed_events (event_id, content_sha256, outcome, processed_at) VALUES
+            (gen_random_uuid(), decode(repeat('ab', 32), 'hex'), 'stored', now() - interval '15 days'),
+            (gen_random_uuid(), decode(repeat('ab', 32), 'hex'), 'stored', now() - interval '13 days')",
+        "INSERT INTO idempotency_keys (caller, route, key, request_sha256, created_at) VALUES
+            ('ops', '/x', 'old', decode(repeat('ab', 32), 'hex'), now() - interval '8 days'),
+            ('ops', '/x', 'new', decode(repeat('ab', 32), 'hex'), now())",
+    ] {
+        sqlx::query(sql).execute(&db.pool).await.unwrap();
+    }
+    let now = chrono::Utc::now();
+    assert_eq!(
+        recon::maintain::purge(&db.pool, now, 604_800)
+            .await
+            .unwrap(),
+        (1, 1)
+    );
+    assert_eq!(
+        recon::maintain::purge(&db.pool, now, 604_800)
+            .await
+            .unwrap(),
+        (0, 0)
+    );
+
+    let made = recon::maintain::create_partitions(&db.pool, date(), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        made,
+        [
+            "transactions_p202701",
+            "settlement_lines_p202701",
+            "transactions_p202702",
+            "settlement_lines_p202702"
+        ]
+    );
+    assert!(
+        recon::maintain::create_partitions(&db.pool, date(), 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // New rows route to their month; the current month stays in DEFAULT.
+    for (id, day) in [("p-jan", "2027-01-15"), ("p-dec", "2026-12-08")] {
+        sqlx::query(
+            "INSERT INTO transaction_keys VALUES ($1, $2::date, decode(repeat('ab', 32), 'hex'))",
+        )
+        .bind(id)
+        .bind(day)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO transactions (payment_id, event_id, event_type, amount_cents, currency, provider,
+                 reference, merchant_id, occurred_at, business_date)
+             VALUES ($1, gen_random_uuid(), 'payment.captured', 100, 'USD', 'CARD_PROCESSOR', 'R1', 'm',
+                     $2::date, $2::date)",
+        )
+        .bind(id)
+        .bind(day)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let homes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT payment_id, tableoid::regclass::text FROM transactions ORDER BY payment_id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        homes,
+        [
+            ("p-dec".to_owned(), "transactions_default".to_owned()),
+            ("p-jan".to_owned(), "transactions_p202701".to_owned())
+        ]
+    );
     db.drop().await;
 }

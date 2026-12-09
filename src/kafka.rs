@@ -1,6 +1,7 @@
 //! Kafka glue (docs/PLAN.md §5.1). Everything that decides anything lives in `consumer`,
 //! `runs` and `outbox`; this module only moves bytes between them and the broker.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -75,15 +76,18 @@ pub async fn consume(
     cfg: &ContractConfig,
     orphan_ttl: chrono::TimeDelta,
 ) -> Result<(), KafkaError> {
-    let c: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", group)
-        .set("enable.auto.commit", "false")
-        .set("enable.partition.eof", "true")
-        .set("auto.offset.reset", "earliest")
-        .create()?;
+    let c: Arc<StreamConsumer> = Arc::new(
+        ClientConfig::new()
+            .set("bootstrap.servers", brokers)
+            .set("group.id", group)
+            .set("enable.auto.commit", "false")
+            .set("enable.partition.eof", "true")
+            .set("auto.offset.reset", "earliest")
+            .create()?,
+    );
     c.subscribe(&[EVENTS_TOPIC])?;
     let mut sweep = tokio::time::interval(Duration::from_secs(60));
+    let mut lag = tokio::time::interval(Duration::from_secs(15));
     loop {
         tokio::select! {
             r = c.recv() => match r {
@@ -108,9 +112,20 @@ pub async fn consume(
                     }
                 }
             },
+            _ = lag.tick() => {
+                // fetch_watermarks blocks on a broker round trip: keep it off this thread.
+                let c2 = Arc::clone(&c);
+                let marks = tokio::task::spawn_blocking(move || {
+                    owned(&c2).into_iter()
+                        .filter_map(|p| c2.fetch_watermarks(EVENTS_TOPIC, p, Duration::from_secs(5)).ok().map(|(_, hw)| (p, hw)))
+                        .collect::<Vec<_>>()
+                }).await.unwrap_or_default();
+                if let Err(e) = consumer::record_high_water(pool, &marks).await {
+                    eprintln!("high water: {e}");
+                }
+            }
             _ = sweep.tick() => {
-                let owned: Vec<i32> = c.assignment().map(|a| a.elements_for_topic(EVENTS_TOPIC).iter().map(|e| e.partition()).collect()).unwrap_or_default();
-                match consumer::sweep_orphans(pool, &owned, Utc::now() - orphan_ttl).await {
+                match consumer::sweep_orphans(pool, &owned(&c), Utc::now() - orphan_ttl).await {
                     Ok(0) => {}
                     Ok(n) => eprintln!("swept {n} orphan events to the DLQ"),
                     Err(e) => eprintln!("sweep: {e}"),
@@ -118,6 +133,17 @@ pub async fn consume(
             }
         }
     }
+}
+
+fn owned(c: &StreamConsumer) -> Vec<i32> {
+    c.assignment()
+        .map(|a| {
+            a.elements_for_topic(EVENTS_TOPIC)
+                .iter()
+                .map(|e| e.partition())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Retries a transient database error with exponential backoff, up to 30 s between tries.

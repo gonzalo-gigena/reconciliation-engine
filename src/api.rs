@@ -61,6 +61,7 @@ pub struct AppState {
     /// sha256(token) → caller.
     pub tokens: HashMap<[u8; 32], Caller>,
     pub idempotency_ttl_secs: i64,
+    pub thresholds: crate::metrics::Thresholds,
 }
 
 /// `API_TOKENS`: comma-separated `caller:role+role:sha256-hex-of-token`, roles in
@@ -519,7 +520,8 @@ impl Idem {
         list_rules,
         create_rule_version,
         healthz,
-        readyz
+        readyz,
+        metrics
     ),
     components(schemas(ErrorEnvelope))
 )]
@@ -542,6 +544,7 @@ pub fn router(st: AppState) -> Router {
         .nest("/api/v1", api)
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
         .with_state(st)
 }
 
@@ -565,6 +568,17 @@ async fn readyz(State(st): State<AppState>) -> StatusCode {
         Ok(_) => StatusCode::OK,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
+}
+
+/// Prometheus scrape: system-wide numbers read from Postgres, plus firing alerts.
+/// Unauthenticated like the health checks: scrapers sit on the internal network.
+#[utoipa::path(get, path = "/metrics", responses(
+    (status = 200, description = "Prometheus text format", content_type = "text/plain")))]
+async fn metrics(State(st): State<AppState>) -> ApiResult<Response> {
+    let snap = crate::metrics::snapshot(&st.pool, &st.thresholds).await?;
+    let alerts = crate::metrics::alerts(&snap, &st.thresholds);
+    let body = crate::metrics::render(&snap, &alerts);
+    Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response())
 }
 
 // ------------------------------------------------------------------------ files

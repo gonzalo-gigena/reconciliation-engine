@@ -494,3 +494,19 @@ fn business_sha(ev: &PaymentEvent) -> [u8; 32] {
     ];
     Sha256::digest(parts.join("\u{1f}")).into()
 }
+
+/// Records the broker high-water mark of owned partitions, for the lag metric (Phase 6).
+pub async fn record_high_water(pool: &PgPool, marks: &[(i32, i64)]) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO consumer_watermarks (topic, kafka_partition, committed_offset, high_water_offset, high_water_at)
+         SELECT $1, p, 0, h, now() FROM UNNEST($2::int[], $3::bigint[]) AS u(p, h)
+         ON CONFLICT (topic, kafka_partition) DO UPDATE
+             SET high_water_offset = EXCLUDED.high_water_offset, high_water_at = now()",
+    )
+    .bind(EVENTS_TOPIC)
+    .bind(marks.iter().map(|m| m.0).collect::<Vec<_>>())
+    .bind(marks.iter().map(|m| m.1).collect::<Vec<_>>())
+    .execute(pool)
+    .await?;
+    Ok(())
+}

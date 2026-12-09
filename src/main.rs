@@ -8,7 +8,8 @@
 //! recon worker                                   queue eligible groups, run them
 //! recon close --provider P --date YYYY-MM-DD     make a group final, emit recon.day-closed
 //! recon redrive --reason R --since RFC3339       publish DLQ'd records again
-//! recon serve                                    ops HTTP API (/api/v1, src/api.rs)
+//! recon serve                                    ops HTTP API (/api/v1, src/api.rs), /metrics
+//! recon maintain                                 daily: purge dedupe/idempotency rows, add partitions
 //! ```
 //!
 //! Environment: `DATABASE_URL` (required); `KAFKA_BROKERS` (localhost:9092); `CONSUMER_GROUP`
@@ -17,6 +18,10 @@
 //! (1000..=100000), `MAX_REJECTED_LINE_BPS` (0..=500). Re-running an ingest resumes it.
 //! serve: `API_ADDR` (127.0.0.1:8080), `API_TOKENS` (required, see `api::parse_tokens`),
 //! `IDEMPOTENCY_TTL_SECS` (604800, 1d..=30d), plus the ingest and run settings above.
+//! Alert thresholds (src/metrics.rs): `FILE_SLA_SECS` (43200), `ALERT_DLQ_PER_HOUR` (50),
+//! `ALERT_CONSUMER_LAG` (36000), `ALERT_CONSUMER_STALE_SECS` (300), `ALERT_WATERMARK_AGE_SECS`
+//! (3600), `ALERT_MATCH_RATE_DROP_BPS` (500), `ALERT_OPEN_EXCEPTION_CENTS` (1000000),
+//! `ALERT_OUTBOX_AGE_SECS` (300).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,8 +33,7 @@ use recon::ingest::{self, FileMeta, Outcome, Settings};
 use recon::kafka::Producer;
 use recon::{kafka, outbox, runs, simulate};
 
-const USAGE: &str =
-    "usage: recon ingest|simulate|consume|relay|worker|close|redrive|serve (see src/main.rs)";
+const USAGE: &str = "usage: recon ingest|simulate|consume|relay|worker|close|redrive|serve|maintain (see src/main.rs)";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -178,11 +182,34 @@ async fn run() -> Result<ExitCode, String> {
             println!("redrove {} records", batch.len());
             Ok(ExitCode::SUCCESS)
         }
+        "maintain" => {
+            let (events, keys) = recon::maintain::purge(&pool, Utc::now(), idempotency_ttl()?)
+                .await
+                .map_err(|e| e.to_string())?;
+            let parts = recon::maintain::create_partitions(&pool, Utc::now().date_naive(), 2)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!(
+                "purged {events} processed_events, {keys} idempotency_keys; created partitions {parts:?}"
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         "serve" => {
-            let ttl = setting("IDEMPOTENCY_TTL_SECS", 604_800)?;
-            if !(86_400..=2_592_000).contains(&ttl) {
-                return Err("IDEMPOTENCY_TTL_SECS must be 86400..=2592000".into());
-            }
+            let ttl = idempotency_ttl()?;
+            let d = recon::metrics::Thresholds::defaults();
+            let thresholds = recon::metrics::Thresholds {
+                file_sla_secs: setting("FILE_SLA_SECS", d.file_sla_secs)?,
+                dlq_per_hour: setting("ALERT_DLQ_PER_HOUR", d.dlq_per_hour)?,
+                consumer_lag: setting("ALERT_CONSUMER_LAG", d.consumer_lag)?,
+                consumer_stale_secs: setting("ALERT_CONSUMER_STALE_SECS", d.consumer_stale_secs)?,
+                watermark_age_secs: setting("ALERT_WATERMARK_AGE_SECS", d.watermark_age_secs)?,
+                match_rate_drop_bps: setting("ALERT_MATCH_RATE_DROP_BPS", d.match_rate_drop_bps)?,
+                open_exception_cents: setting(
+                    "ALERT_OPEN_EXCEPTION_CENTS",
+                    d.open_exception_cents,
+                )?,
+                outbox_age_secs: setting("ALERT_OUTBOX_AGE_SECS", d.outbox_age_secs)?,
+            };
             let contract = ContractConfig::defaults();
             contract.validate()?;
             let st = recon::api::AppState {
@@ -192,6 +219,7 @@ async fn run() -> Result<ExitCode, String> {
                 contract,
                 tokens: recon::api::parse_tokens(&env("API_TOKENS").unwrap_or_default())?,
                 idempotency_ttl_secs: ttl,
+                thresholds,
             };
             let addr = env("API_ADDR").unwrap_or_else(|| "127.0.0.1:8080".into());
             let listener = tokio::net::TcpListener::bind(&addr)
@@ -208,6 +236,14 @@ async fn run() -> Result<ExitCode, String> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+fn idempotency_ttl() -> Result<i64, String> {
+    let ttl = setting("IDEMPOTENCY_TTL_SECS", 604_800)?;
+    if !(86_400..=2_592_000).contains(&ttl) {
+        return Err("IDEMPOTENCY_TTL_SECS must be 86400..=2592000".into());
+    }
+    Ok(ttl)
 }
 
 fn ingest_settings() -> Result<Settings, String> {
