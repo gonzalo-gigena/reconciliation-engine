@@ -111,12 +111,24 @@ pub async fn queue(
     provider: &str,
     date: NaiveDate,
 ) -> Result<Option<i64>, sqlx::Error> {
+    Ok(queue_or_existing(conn, provider, date)
+        .await?
+        .and_then(|(id, new)| new.then_some(id)))
+}
+
+/// Like `queue`, but a key that already has a run returns that run: `(run_id, newly queued)`.
+/// `None` only for a provider without rules.
+pub async fn queue_or_existing(
+    conn: &mut PgConnection,
+    provider: &str,
+    date: NaiveDate,
+) -> Result<Option<(i64, bool)>, sqlx::Error> {
     let version = ruleset_version(conn, provider).await?;
     if version == 0 {
         return Ok(None);
     }
     let fp = fingerprint(conn, provider, date).await?;
-    sqlx::query_scalar(
+    let new: Option<i64> = sqlx::query_scalar(
         "INSERT INTO runs (provider, business_date, ruleset_version, input_fingerprint)
          VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING run_id",
     )
@@ -124,8 +136,22 @@ pub async fn queue(
     .bind(date)
     .bind(version)
     .bind(&fp[..])
-    .fetch_optional(conn)
-    .await
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(id) = new {
+        return Ok(Some((id, true)));
+    }
+    let id = sqlx::query_scalar(
+        "SELECT run_id FROM runs WHERE provider = $1 AND business_date = $2
+           AND ruleset_version = $3 AND input_fingerprint = $4",
+    )
+    .bind(provider)
+    .bind(date)
+    .bind(version)
+    .bind(&fp[..])
+    .fetch_one(conn)
+    .await?;
+    Ok(Some((id, false)))
 }
 
 /// §3.5: why the group may not run yet, or `Ok(())`.
@@ -272,6 +298,30 @@ pub async fn work_once(
 
 // ------------------------------------------------------------------------ executing
 
+/// A rule row's round and params as the matcher reads them. Also validates new rule versions.
+pub fn rule_kind(round: i16, p: &Value) -> Result<RuleKind, &'static str> {
+    let days = || {
+        p.get("window_days")
+            .and_then(Value::as_u64)
+            .and_then(|d| u8::try_from(d).ok())
+            .filter(|d| *d <= 7)
+            .ok_or("window_days must be 0..=7")
+    };
+    Ok(match round {
+        1 => RuleKind::RefAmount {
+            window_days: days()?,
+        },
+        2 => RuleKind::AmountDate {
+            window_days: days()?,
+        },
+        3 => RuleKind::Split {
+            window_days: days()?,
+        },
+        4 => RuleKind::Deposit,
+        _ => return Err("round must be 1..=4"),
+    })
+}
+
 async fn rules(pool: &PgPool, c: &Claim) -> Result<(Vec<Rule>, u8), RunError> {
     // The first `ruleset_version` rows are the ruleset this run was queued with.
     let rows: Vec<(String, i32, i16, String)> = sqlx::query_as(
@@ -292,27 +342,9 @@ async fn rules(pool: &PgPool, c: &Claim) -> Result<(Vec<Rule>, u8), RunError> {
     let mut out = Vec::new();
     let mut window = 0;
     for (rule_id, (version, round, params)) in latest {
-        let bad = |why| RunError::BadRule(rule_id.clone(), why);
-        let p: Value = serde_json::from_str(&params).map_err(|_| bad("params is not JSON"))?;
-        let days = || {
-            p.get("window_days")
-                .and_then(Value::as_u64)
-                .and_then(|d| u8::try_from(d).ok())
-                .filter(|d| *d <= 7)
-                .ok_or(bad("window_days must be 0..=7"))
-        };
-        let kind = match round {
-            1 => RuleKind::RefAmount {
-                window_days: days()?,
-            },
-            2 => RuleKind::AmountDate {
-                window_days: days()?,
-            },
-            3 => RuleKind::Split {
-                window_days: days()?,
-            },
-            _ => RuleKind::Deposit,
-        };
+        let p: Value = serde_json::from_str(&params)
+            .map_err(|_| RunError::BadRule(rule_id.clone(), "params is not JSON"))?;
+        let kind = rule_kind(round, &p).map_err(|why| RunError::BadRule(rule_id.clone(), why))?;
         if let RuleKind::RefAmount { window_days }
         | RuleKind::AmountDate { window_days }
         | RuleKind::Split { window_days } = kind

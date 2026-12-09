@@ -8,12 +8,15 @@
 //! recon worker                                   queue eligible groups, run them
 //! recon close --provider P --date YYYY-MM-DD     make a group final, emit recon.day-closed
 //! recon redrive --reason R --since RFC3339       publish DLQ'd records again
+//! recon serve                                    ops HTTP API (/api/v1, src/api.rs)
 //! ```
 //!
 //! Environment: `DATABASE_URL` (required); `KAFKA_BROKERS` (localhost:9092); `CONSUMER_GROUP`
 //! (recon); `EVENT_PARTITIONS` (24); `RUN_GRACE_SECS` (3600); `RUN_LEASE_SECS` (30);
 //! `ORPHAN_EVENT_TTL_SECS` (86400); ingest: `RAW_STORE_DIR` (./raw-store), `CHUNK_LINES`
 //! (1000..=100000), `MAX_REJECTED_LINE_BPS` (0..=500). Re-running an ingest resumes it.
+//! serve: `API_ADDR` (127.0.0.1:8080), `API_TOKENS` (required, see `api::parse_tokens`),
+//! `IDEMPOTENCY_TTL_SECS` (604800, 1d..=30d), plus the ingest and run settings above.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -26,7 +29,7 @@ use recon::kafka::Producer;
 use recon::{kafka, outbox, runs, simulate};
 
 const USAGE: &str =
-    "usage: recon ingest|simulate|consume|relay|worker|close|redrive (see src/main.rs)";
+    "usage: recon ingest|simulate|consume|relay|worker|close|redrive|serve (see src/main.rs)";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -175,20 +178,39 @@ async fn run() -> Result<ExitCode, String> {
             println!("redrove {} records", batch.len());
             Ok(ExitCode::SUCCESS)
         }
+        "serve" => {
+            let ttl = setting("IDEMPOTENCY_TTL_SECS", 604_800)?;
+            if !(86_400..=2_592_000).contains(&ttl) {
+                return Err("IDEMPOTENCY_TTL_SECS must be 86400..=2592000".into());
+            }
+            let contract = ContractConfig::defaults();
+            contract.validate()?;
+            let st = recon::api::AppState {
+                pool,
+                runs: rs,
+                ingest: ingest_settings()?,
+                contract,
+                tokens: recon::api::parse_tokens(&env("API_TOKENS").unwrap_or_default())?,
+                idempotency_ttl_secs: ttl,
+            };
+            let addr = env("API_ADDR").unwrap_or_else(|| "127.0.0.1:8080".into());
+            let listener = tokio::net::TcpListener::bind(&addr)
+                .await
+                .map_err(|e| format!("{addr}: {e}"))?;
+            println!("listening on {addr}");
+            axum::serve(listener, recon::api::router(st))
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(ExitCode::SUCCESS)
+        }
         _ => Err(USAGE.into()),
     }
 }
 
-async fn ingest_cmd(pool: &sqlx::PgPool, args: &[String]) -> Result<ExitCode, String> {
-    let path = args.get(1).ok_or(USAGE)?;
-    let meta = FileMeta {
-        provider: flag(args, "--provider")?,
-        txn_date: date(&flag(args, "--date")?)?,
-        file_kind: flag(args, "--kind")?,
-        revision: flag(args, "--revision")?
-            .parse()
-            .map_err(|e| format!("--revision: {e}"))?,
-    };
+fn ingest_settings() -> Result<Settings, String> {
     let mut s = Settings::defaults(PathBuf::from(
         env("RAW_STORE_DIR").unwrap_or_else(|| "raw-store".into()),
     ));
@@ -206,6 +228,20 @@ async fn ingest_cmd(pool: &sqlx::PgPool, args: &[String]) -> Result<ExitCode, St
             .filter(|n| (0..=500).contains(n))
             .ok_or("MAX_REJECTED_LINE_BPS must be 0..=500")?;
     }
+    Ok(s)
+}
+
+async fn ingest_cmd(pool: &sqlx::PgPool, args: &[String]) -> Result<ExitCode, String> {
+    let path = args.get(1).ok_or(USAGE)?;
+    let meta = FileMeta {
+        provider: flag(args, "--provider")?,
+        txn_date: date(&flag(args, "--date")?)?,
+        file_kind: flag(args, "--kind")?,
+        revision: flag(args, "--revision")?
+            .parse()
+            .map_err(|e| format!("--revision: {e}"))?,
+    };
+    let s = ingest_settings()?;
     let out = ingest::ingest(pool, path.as_ref(), &meta, &s)
         .await
         .map_err(|e| e.to_string())?;

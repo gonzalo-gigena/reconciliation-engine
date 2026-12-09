@@ -2,7 +2,7 @@
 
 Source design: "Reconciliation Engine, Step by Step" artifact.
 Target: millions of transactions/day, Rust, Postgres, Kafka.
-Status: Phases 0–4 implemented on branch `feat/recon-engine`. Next: Phase 5 (HTTP API).
+Status: Phases 0–5 implemented on branch `feat/recon-engine`. Next: Phase 6 (metrics, health, alerts).
 
 **Decisions (2026-12-08):**
 - Currency is USD only.
@@ -20,6 +20,15 @@ Status: Phases 0–4 implemented on branch `feat/recon-engine`. Next: Phase 5 (H
 - A transient DB error retries the record inline, which pauses every partition the instance owns.
 - Run exceptions belong to one group: the payment's date if there is a payment, otherwise the line's. A match in a neighbouring day cancels the other group's open exception.
 - Late *settlement lines* for a closed day are not handled yet (only late events are).
+
+**Phase 5 decisions (2026-12-08):**
+- Auth is static service tokens until an identity provider exists: `API_TOKENS` lists `caller:role+role:sha256(token)`, so only hashes are configured. OIDC replaces `api::parse_tokens` and `api::authenticate`. Roles are `read`, `write`, `rules`.
+- `POST /files` takes the raw file as the body and `provider`, `date`, `kind`, `revision` as query parameters. It loads the file before answering (`201`). The idempotency hash covers the parameters and the file's sha256.
+- Idempotency: the claim row is committed first (it is what makes a concurrent retry see `409`). The handler's writes and the stored response then commit in **one transaction**. A 4xx is stored and replayed like a success; a 5xx releases the key so the client can retry. An unfinished claim older than 15 min (crashed handler) may be taken over by a request with the same body.
+- Adjustment accounts, from the sign of `difference_cents`: positive (the provider has more than we booked) debits `provider_clearing:<provider>` and credits `recon_suspense`; negative is the reverse. The currency is the first `ALLOWED_CURRENCIES` entry (USD).
+- `rematch` queues a run of the exception's group with the current rules (`409 group_closed` on a closed day). The exception stays open until that run replaces it.
+- A row lock and a sum must be separate statements: under READ COMMITTED, a subquery in the `FOR UPDATE` statement reads the snapshot from before the lock wait. Both the remaining-amount check and rule version bumps lock first, then read.
+- `/readyz` checks Postgres only; the API process never talks to Kafka (its writes go through the outbox). `/metrics` comes in Phase 6. The OpenAPI document is served at `/api/v1/openapi.json`.
 
 ---
 
@@ -304,7 +313,7 @@ Rules for `adjust`:
 | 2 ✅ | `matcher.rs`: pure R1–R4 with a ±1-day window and gross/fee handling; never guesses | Per-rule tests; the demo golden test; "paired + unpaired = total"; i128 sum overflow guard |
 | 3 ✅ | Ingest: raw store (local now; encryption comes with the bucket), sha256, revisions and supersede, chunked `UNNEST` insert with checkpoint, trailer check, `rejected_lines` turned into exceptions, first adapter | Duplicate file; truncated file; kill and resume; corrected-file revision supersedes and re-queues the run; `net ≠ gross − fee` is rejected |
 | 4 ✅ | Kafka: `simulate` (valid plus every invalid case), consumer (validate → DB or DLQ through the outbox, pending events, watermarks), `runs` worker with lease and fencing, relay, `redrive` | Duplicate delivery; business-key duplicate with a new `event_id`; poison message; key mismatch; refund before capture; orphan TTL; crash between DB and commit; DLQ publish failure; redrive; **worker killed or lease lost mid-run (zombie commit rejected)**; run deferred while lag is high; late event after day close |
-| 5 | HTTP API (`axum`) and OpenAPI, auth roles, idempotency store | OpenAPI contract tests; same key + same body replays; same key + different body gives `422`; concurrent same key gives `409`; two partial adjustments cannot exceed the remaining amount |
+| 5 ✅ | HTTP API (`axum`) and OpenAPI, auth roles, idempotency store | OpenAPI contract tests; same key + same body replays; same key + different body gives `422`; concurrent same key gives `409`; two partial adjustments cannot exceed the remaining amount |
 | 6 | Metrics, health checks, alerts (file SLA, DLQ rate, consumer lag, watermark age, match-rate drop, open-exception amount) | `/metrics` scrape test; alert rules unit-tested |
 | 7 | Load and chaos: 5 M synthetic txns plus a 1 M-line file at 10× peak, with a broker restart, Postgres failover and consumer kills during the run | Lag stays under 60 s; groups close within the SLA; final state equals a run without faults (no lost or duplicated rows) |
 

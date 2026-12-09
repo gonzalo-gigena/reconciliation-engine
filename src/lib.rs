@@ -6,6 +6,7 @@
     clippy::disallowed_types
 )]
 
+pub mod api;
 pub mod card_processor;
 pub mod consumer;
 pub mod contract;
