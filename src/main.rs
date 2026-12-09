@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! recon ingest <path> --provider P --date YYYY-MM-DD --kind settlement|deposit --revision N
-//! recon simulate --date YYYY-MM-DD [--count N]   publish synthetic payments.events
+//! recon simulate --date YYYY-MM-DD [--count N] [--out F]  publish synthetic payments.events
+//!                                                (--out: write `key value` lines for rpk)
 //! recon consume                                  payments.events → Postgres / DLQ outbox
 //! recon relay                                    outbox → Kafka
 //! recon worker                                   queue eligible groups, run them
@@ -80,8 +81,19 @@ async fn run() -> Result<ExitCode, String> {
         let count = flag(&args, "--count").map_or(Ok(1000), |c| {
             c.parse().map_err(|_| "--count must be a number")
         })?;
-        let p = Producer::new(&brokers).map_err(|e| e.to_string())?;
         let msgs = [simulate::valid(count, day), simulate::invalid(day)].concat();
+        if let Ok(out) = flag(&args, "--out") {
+            // `key value` per line, for `rpk topic produce -f '%k %v\n'` (scripts/chaos.sh).
+            // Keys hold no spaces and JSON payloads no raw newlines.
+            let text: String = msgs
+                .iter()
+                .map(|m| format!("{} {}\n", m.key, m.payload))
+                .collect();
+            std::fs::write(&out, text).map_err(|e| format!("{out}: {e}"))?;
+            println!("wrote {} records to {out}", msgs.len());
+            return Ok(ExitCode::SUCCESS);
+        }
+        let p = Producer::new(&brokers).map_err(|e| e.to_string())?;
         for m in &msgs {
             p.send(
                 recon::consumer::EVENTS_TOPIC,

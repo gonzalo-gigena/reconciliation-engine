@@ -2,7 +2,7 @@
 
 Source design: "Reconciliation Engine, Step by Step" artifact.
 Target: millions of transactions/day, Rust, Postgres, Kafka.
-Status: Phases 0–6 implemented on branch `feat/recon-engine`. Next: Phase 7 (load and chaos).
+Status: Phases 0–6 implemented on branch `feat/recon-engine`; Phase 7 scaled down locally (`scripts/chaos.sh`). Next: consumer throughput, then Phase 7 at full scale on staging.
 
 **Decisions (2026-12-08):**
 - Currency is USD only.
@@ -39,6 +39,14 @@ Status: Phases 0–6 implemented on branch `feat/recon-engine`. Next: Phase 7 (l
 - An `outbox_stuck` alert was added (oldest unpublished row): the DLQ and ledger adjustments both depend on the relay.
 - No in-process latency histograms yet, so no file uses floats. They come with the `metrics` crate when a latency SLO exists.
 - `recon maintain` (run daily) deletes `processed_events` older than 14 days and expired `idempotency_keys` in batches of 10k. It also creates monthly partitions of `transactions` and `settlement_lines` for the next 2 months. The current month is never created, because the DEFAULT partition may already hold its rows; data from before the first run stays in DEFAULT.
+
+**Phase 7, scaled down (2026-12-09):**
+- `scripts/chaos.sh` uses existing tools instead of new code: `rpk topic produce` for load (from `recon simulate --out`), `docker compose restart` and `kill -9` for faults, and SQL fingerprints for the comparison. Records are produced once, so the clean run and the faulted run read identical bytes, offsets and broker timestamps.
+- Faults: a consumer SIGKILLed at 15 %, a broker restart at 35 %, a Postgres restart at 55 %, both consumers SIGKILLed at 75 %. Two consumers share the group, so rebalances are covered.
+- Result with `N=5000` (5,523 records, 23 invalid): **identical end state** across transactions, processed events, pending events, DLQ and exceptions. No loss, no duplicates.
+- **Finding: one consumer handles ~400 records/s**, below the 600 msg/s design peak (§2), because each record is its own transaction. Batching several records per transaction (per partition, one watermark update) is the fix to make before the full run.
+- Finding: after a SIGKILL its partitions are idle for ~45 s (the group session timeout). Lower `session.timeout.ms` if the 60 s lag target needs headroom.
+- Not covered locally: a real Postgres failover (needs a replica), 5 M transactions at 10× peak, the 60 s lag target, settlement ingest under faults. These need staging.
 
 ---
 
@@ -325,7 +333,7 @@ Rules for `adjust`:
 | 4 ✅ | Kafka: `simulate` (valid plus every invalid case), consumer (validate → DB or DLQ through the outbox, pending events, watermarks), `runs` worker with lease and fencing, relay, `redrive` | Duplicate delivery; business-key duplicate with a new `event_id`; poison message; key mismatch; refund before capture; orphan TTL; crash between DB and commit; DLQ publish failure; redrive; **worker killed or lease lost mid-run (zombie commit rejected)**; run deferred while lag is high; late event after day close |
 | 5 ✅ | HTTP API (`axum`) and OpenAPI, auth roles, idempotency store | OpenAPI contract tests; same key + same body replays; same key + different body gives `422`; concurrent same key gives `409`; two partial adjustments cannot exceed the remaining amount |
 | 6 ✅ | Metrics, health checks, alerts (file SLA, DLQ rate, consumer lag, watermark age, match-rate drop, open-exception amount) | `/metrics` scrape test; alert rules unit-tested |
-| 7 | Load and chaos: 5 M synthetic txns plus a 1 M-line file at 10× peak, with a broker restart, Postgres failover and consumer kills during the run | Lag stays under 60 s; groups close within the SLA; final state equals a run without faults (no lost or duplicated rows) |
+| 7 (local ✅) | Load and chaos: 5 M synthetic txns plus a 1 M-line file at 10× peak, with a broker restart, Postgres failover and consumer kills during the run | Lag stays under 60 s; groups close within the SLA; final state equals a run without faults (no lost or duplicated rows) |
 
 Dependencies: `tokio`, `axum`, `sqlx`, `rdkafka` (`cmake-build`), `serde`/`serde_json`, `uuid` (v5, v7), `chrono`, `sha2`, `csv`, `utoipa`, `metrics` + `metrics-exporter-prometheus`, `tracing`, `thiserror`. Dev-only: `proptest`, `testcontainers`.
 
