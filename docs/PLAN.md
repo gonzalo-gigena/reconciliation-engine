@@ -127,6 +127,7 @@ The 2⁵³ cap exists because JSON consumers written in JavaScript lose precisio
 | `kind` | enum | `txn` \| `batch` \| `fee` \| `adjustment`. Batch lines are allowed above `MAX_TXN_CENTS`. |
 | `currency`, `provider` | as in §3.1 | |
 
+- A batch line that does not equal the sum of its lines' `net` is a `deposit_mismatch` exception. If any difference is too large for one amount (over 2⁵³ cents), the run **fails** instead of storing a wrong number.
 - R1–R3 compare the internal `amount_cents` with `gross_cents`. A fee difference is recorded on the match, not raised as an exception. R4 compares the sum of `net_cents` with the bank deposit.
 - Matching for group `(provider, D)` also considers still-unmatched lines and transactions from `D−1` and `D+1`. The window is a rule parameter.
 
@@ -286,7 +287,7 @@ Rules for `adjust`:
 |---|---|---|
 | 0 ✅ | Single crate, `docker-compose` (Postgres 17, Redpanda), migrations with every `CHECK`/`UNIQUE`, `clippy.toml`, CI migration check for float types | `sqlx migrate run`; `cargo clippy -D warnings`; the CI check fails on a planted `NUMERIC` |
 | 1 ✅ | `money.rs` (`Cents`, `Total`, `parse_cents`); `contract.rs` (envelope and data validation returning reason codes; PAN scan) | Every §4 table row; proptests; every §3.1/§5.1 reason code has a test |
-| 2 | `matcher.rs`: pure R1–R4 with a ±1-day window and gross/fee handling; never guesses | Per-rule tests; the demo golden test; "paired + unpaired = total"; i128 sum overflow guard |
+| 2 ✅ | `matcher.rs`: pure R1–R4 with a ±1-day window and gross/fee handling; never guesses | Per-rule tests; the demo golden test; "paired + unpaired = total"; i128 sum overflow guard |
 | 3 | Ingest: raw store (encrypted), sha256, revisions and supersede, chunked `COPY` with checkpoint, trailer check, `rejected_lines` turned into exceptions, first adapter | Duplicate file; truncated file; kill and resume; corrected-file revision supersedes and re-queues the run; `net ≠ gross − fee` is rejected |
 | 4 | Kafka: `simulate` (valid plus every invalid case), consumer (validate → DB or DLQ through the outbox, pending events, watermarks), `runs` worker with lease and fencing, relay, `redrive` | Duplicate delivery; business-key duplicate with a new `event_id`; poison message; key mismatch; refund before capture; orphan TTL; crash between DB and commit; DLQ publish failure; redrive; **worker killed or lease lost mid-run (zombie commit rejected)**; run deferred while lag is high; late event after day close |
 | 5 | HTTP API (`axum`) and OpenAPI, auth roles, idempotency store | OpenAPI contract tests; same key + same body replays; same key + different body gives `422`; concurrent same key gives `409`; two partial adjustments cannot exceed the remaining amount |
