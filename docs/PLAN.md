@@ -59,7 +59,7 @@ Status: plan only — no code yet. Awaiting confirmation before Phase 0.
 | Design peak (10× avg) | 600 msg/s |
 | `payments.events` partitions | 24 |
 | Settlement file size | ~1 M lines, 1–2 GB |
-| Ingest | `COPY` 10k-line chunks, target ≥ 50k lines/s |
+| Ingest | 10k-line chunks (`UNNEST` batch insert; switch to `COPY` if Phase 7 misses the target), target ≥ 50k lines/s |
 | Match group in memory | ~1 M rows × ~120 B ≈ 120 MB per worker |
 | Sums | Each amount is i64 and stays below 2⁵³ (§7). Totals accumulate in **i128**, so 5 M × 10¹² cannot overflow. |
 
@@ -114,6 +114,11 @@ The 2⁵³ cap exists because JSON consumers written in JavaScript lose precisio
 - `sha256 UNIQUE`: the same bytes are a duplicate.
 - `UNIQUE (provider, txn_date, file_kind, revision)`. A corrected file comes in as `revision + 1`. It **supersedes** the previous revision: the old lines are marked superseded (never deleted), and a group re-run is queued (§5.2).
 - If a provider re-sends a different file under the same revision, it is rejected as `409 revision_conflict`.
+- Supersede happens when revision N+1 finishes loading, not when it arrives, so a rejected correction never hides a good file. The highest `loaded` revision of `(provider, txn_date, file_kind)` wins; the others become `superseded` (`superseded_by` set), their open `unparseable_line` exceptions are cancelled, and a `runs` row is queued for `(provider, txn_date)`. Until Phase 4 versions the rules, that row uses `ruleset_version = 1` and a fingerprint over the group's loaded file hashes.
+- A revision number stays taken even if its file was rejected; the fix comes as the next revision.
+- **Load.** The file is copied untouched into the raw store (local directory for now; the bucket with encryption replaces one function). Lines go in `CHUNK_LINES` chunks; each chunk is one transaction that inserts its lines and rejected lines (`INSERT … SELECT FROM UNNEST(arrays) ON CONFLICT DO NOTHING`, not `COPY`: one round trip per chunk without a staging table) and moves `last_line_done`, fenced on its previous value. Sending the same bytes again while the file is `received`/`loading` resumes after `last_line_done`; once it is `loaded` or `rejected` it is a `duplicate_file`.
+- Lines of a `loading` or `rejected` file stay in `settlement_lines` but are inert: **matching reads only lines whose file is `loaded` and that are not `superseded`.**
+- A rejected file records `reject_reason`: `bad_header`, `trailer_missing`, `trailer_malformed`, `data_after_trailer`, `trailer_count_mismatch`, `trailer_amount_mismatch`, `too_many_rejected_lines`.
 
 **Line (produced by adapters).**
 
@@ -134,7 +139,7 @@ The 2⁵³ cap exists because JSON consumers written in JavaScript lose precisio
 **Rejected lines and the trailer.**
 - A line that fails parsing or validation is stored in `rejected_lines` with a reason. It is never dropped.
 - More than `MAX_REJECTED_LINE_BPS` rejected lines means the whole file is rejected.
-- In an accepted file, **each rejected line becomes an `unparseable_line` exception**.
+- In an accepted file, **each rejected line becomes an `unparseable_line` exception** (`file_id`/`file_line_no` point at the rejected line, `business_date` is the file's `txn_date`, `difference_cents = 0` because the amount is unknown).
 - The trailer **line count** is checked against all lines. The trailer **amount** is checked against the parsed lines, with the count and list of rejected lines reported next to it.
 
 ### 3.4 Late events vs. closed days
@@ -288,7 +293,7 @@ Rules for `adjust`:
 | 0 ✅ | Single crate, `docker-compose` (Postgres 17, Redpanda), migrations with every `CHECK`/`UNIQUE`, `clippy.toml`, CI migration check for float types | `sqlx migrate run`; `cargo clippy -D warnings`; the CI check fails on a planted `NUMERIC` |
 | 1 ✅ | `money.rs` (`Cents`, `Total`, `parse_cents`); `contract.rs` (envelope and data validation returning reason codes; PAN scan) | Every §4 table row; proptests; every §3.1/§5.1 reason code has a test |
 | 2 ✅ | `matcher.rs`: pure R1–R4 with a ±1-day window and gross/fee handling; never guesses | Per-rule tests; the demo golden test; "paired + unpaired = total"; i128 sum overflow guard |
-| 3 | Ingest: raw store (encrypted), sha256, revisions and supersede, chunked `COPY` with checkpoint, trailer check, `rejected_lines` turned into exceptions, first adapter | Duplicate file; truncated file; kill and resume; corrected-file revision supersedes and re-queues the run; `net ≠ gross − fee` is rejected |
+| 3 ✅ | Ingest: raw store (local now; encryption comes with the bucket), sha256, revisions and supersede, chunked `UNNEST` insert with checkpoint, trailer check, `rejected_lines` turned into exceptions, first adapter | Duplicate file; truncated file; kill and resume; corrected-file revision supersedes and re-queues the run; `net ≠ gross − fee` is rejected |
 | 4 | Kafka: `simulate` (valid plus every invalid case), consumer (validate → DB or DLQ through the outbox, pending events, watermarks), `runs` worker with lease and fencing, relay, `redrive` | Duplicate delivery; business-key duplicate with a new `event_id`; poison message; key mismatch; refund before capture; orphan TTL; crash between DB and commit; DLQ publish failure; redrive; **worker killed or lease lost mid-run (zombie commit rejected)**; run deferred while lag is high; late event after day close |
 | 5 | HTTP API (`axum`) and OpenAPI, auth roles, idempotency store | OpenAPI contract tests; same key + same body replays; same key + different body gives `422`; concurrent same key gives `409`; two partial adjustments cannot exceed the remaining amount |
 | 6 | Metrics, health checks, alerts (file SLA, DLQ rate, consumer lag, watermark age, match-rate drop, open-exception amount) | `/metrics` scrape test; alert rules unit-tested |
