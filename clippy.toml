@@ -1,0 +1,6 @@
+# Money is integer cents. Floats are banned crate-wide (docs/PLAN.md §4.5).
+# Only src/metrics.rs (Phase 6) may opt out with #[allow(clippy::disallowed_types)].
+disallowed-types = [
+  { path = "f32", reason = "money is integer cents; floats are banned" },
+  { path = "f64", reason = "money is integer cents; floats are banned" },
+]
