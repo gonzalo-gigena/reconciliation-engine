@@ -2,7 +2,7 @@
 
 Source design: "Reconciliation Engine, Step by Step" artifact.
 Target: millions of transactions/day, Rust, Postgres, Kafka.
-Status: plan only — no code yet. Awaiting confirmation before Phase 0.
+Status: Phases 0–3 implemented on branch `feat/recon-engine`. Next: Phase 4 (Kafka). Phase 4 must read only lines of `loaded`, non-superseded files (§3.3).
 
 **Decisions (2026-12-08):**
 - Currency is USD only.
