@@ -13,38 +13,6 @@ Components, queues and data stores:
 
 ![Architecture](docs/architecture.svg)
 
-
-```mermaid
-flowchart LR
-    P[payments producer<br/>or recon simulate] -->|payments.events<br/>24 partitions| C[recon consume]
-    F[provider settlement file] -->|recon ingest / POST /files| I[ingest]
-
-    subgraph PG[Postgres]
-        T[(transactions<br/>pending_events<br/>processed_events<br/>consumer_watermarks)]
-        S[(source_files<br/>settlement_lines<br/>rejected_lines)]
-        R[(runs<br/>matches<br/>exceptions<br/>adjustments)]
-        O[(outbox)]
-    end
-
-    C -->|valid, per-partition batch txn| T
-    C -->|invalid → DLQ record| O
-    I -->|raw copy| RS[(raw store)]
-    I -->|chunked UNNEST insert| S
-
-    W[recon worker] -->|schedule eligible groups,<br/>lease + fencing token| R
-    T --> W
-    S --> W
-
-    API[recon serve<br/>/api/v1, /metrics] --> R
-    API -->|resolutions| O
-    CL[recon close] -->|day-closed| O
-
-    O --> RL[recon relay]
-    RL -->|payments.events.dlq| K1[ops]
-    RL -->|recon.ledger-adjustments| K2[ledger]
-    RL -->|recon.day-closed| K3[payouts / finance]
-```
-
 The binary runs one role per process. Run as many copies of each as you need:
 
 | Command | Role | Source |
