@@ -7,7 +7,12 @@
 )]
 
 pub mod card_processor;
+pub mod consumer;
 pub mod contract;
 pub mod ingest;
+pub mod kafka;
 pub mod matcher;
 pub mod money;
+pub mod outbox;
+pub mod runs;
+pub mod simulate;

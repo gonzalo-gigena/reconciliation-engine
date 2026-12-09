@@ -20,8 +20,6 @@ use crate::money::{Cents, MoneyError, Total};
 
 /// Default for the `MAX_SETTLEMENT_LINE_CENTS` setting (§7).
 pub const DEFAULT_MAX_SETTLEMENT_LINE_CENTS: i64 = 100_000_000_000_000;
-/// Placeholder until match rules are versioned (Phase 4).
-const RULESET_VERSION: i32 = 1;
 
 /// Ingest settings (§7). `Settings::defaults` gives the documented defaults.
 #[derive(Debug, Clone)]
@@ -592,26 +590,7 @@ async fn supersede(
     .execute(&mut **tx)
     .await?;
 
-    // Fingerprint of the group's inputs as ingest sees them: its loaded files.
-    // Phase 4 adds transaction count/sum (§5.2).
-    let shas: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT sha256 FROM source_files
-         WHERE provider = $1 AND txn_date = $2 AND status = 'loaded' ORDER BY file_kind",
-    )
-    .bind(provider)
-    .bind(txn_date)
-    .fetch_all(&mut **tx)
-    .await?;
-    let fingerprint: [u8; 32] = Sha256::digest(shas.concat()).into();
-    sqlx::query(
-        "INSERT INTO runs (provider, business_date, ruleset_version, input_fingerprint)
-         VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-    )
-    .bind(provider)
-    .bind(txn_date)
-    .bind(RULESET_VERSION)
-    .bind(&fingerprint[..])
-    .execute(&mut **tx)
-    .await?;
+    // Same key as the queued or done run (nothing changed) → no new run.
+    crate::runs::queue(tx, provider, txn_date).await?;
     Ok(())
 }

@@ -2,7 +2,7 @@
 
 Source design: "Reconciliation Engine, Step by Step" artifact.
 Target: millions of transactions/day, Rust, Postgres, Kafka.
-Status: Phases 0–3 implemented on branch `feat/recon-engine`. Next: Phase 4 (Kafka). Phase 4 must read only lines of `loaded`, non-superseded files (§3.3).
+Status: Phases 0–4 implemented on branch `feat/recon-engine`. Next: Phase 5 (HTTP API).
 
 **Decisions (2026-12-08):**
 - Currency is USD only.
@@ -11,6 +11,15 @@ Status: Phases 0–3 implemented on branch `feat/recon-engine`. Next: Phase 4 (K
 - All times are UTC.
 - Providers are generic US providers (§8).
 - A day that has been closed is final. Late events become exceptions on the current open day (§3.4).
+
+**Phase 4 decisions (2026-12-08):**
+- Closing a day is an explicit step (`recon close`), not automatic after a run, because a corrected file can still arrive. It needs the group's latest run to be `done`.
+- A provider's ruleset version is its number of `match_rules` rows. Rows are append-only, and a run uses the first N rows. Migration 0004 seeds the four default rules for `CARD_PROCESSOR`.
+- Expected-file SLA (§3.5.1) is simplified to "a settlement file is loaded". The `file_missing` alert comes in Phase 6.
+- A redrive is marked by a Kafka header (`x-redrive`). A plain redelivery of a DLQ'd event is a duplicate; only a redrive retries it. Redrive keeps the original key and broker timestamp.
+- A transient DB error retries the record inline, which pauses every partition the instance owns.
+- Run exceptions belong to one group: the payment's date if there is a payment, otherwise the line's. A match in a neighbouring day cancels the other group's open exception.
+- Late *settlement lines* for a closed day are not handled yet (only late events are).
 
 ---
 
@@ -294,7 +303,7 @@ Rules for `adjust`:
 | 1 ✅ | `money.rs` (`Cents`, `Total`, `parse_cents`); `contract.rs` (envelope and data validation returning reason codes; PAN scan) | Every §4 table row; proptests; every §3.1/§5.1 reason code has a test |
 | 2 ✅ | `matcher.rs`: pure R1–R4 with a ±1-day window and gross/fee handling; never guesses | Per-rule tests; the demo golden test; "paired + unpaired = total"; i128 sum overflow guard |
 | 3 ✅ | Ingest: raw store (local now; encryption comes with the bucket), sha256, revisions and supersede, chunked `UNNEST` insert with checkpoint, trailer check, `rejected_lines` turned into exceptions, first adapter | Duplicate file; truncated file; kill and resume; corrected-file revision supersedes and re-queues the run; `net ≠ gross − fee` is rejected |
-| 4 | Kafka: `simulate` (valid plus every invalid case), consumer (validate → DB or DLQ through the outbox, pending events, watermarks), `runs` worker with lease and fencing, relay, `redrive` | Duplicate delivery; business-key duplicate with a new `event_id`; poison message; key mismatch; refund before capture; orphan TTL; crash between DB and commit; DLQ publish failure; redrive; **worker killed or lease lost mid-run (zombie commit rejected)**; run deferred while lag is high; late event after day close |
+| 4 ✅ | Kafka: `simulate` (valid plus every invalid case), consumer (validate → DB or DLQ through the outbox, pending events, watermarks), `runs` worker with lease and fencing, relay, `redrive` | Duplicate delivery; business-key duplicate with a new `event_id`; poison message; key mismatch; refund before capture; orphan TTL; crash between DB and commit; DLQ publish failure; redrive; **worker killed or lease lost mid-run (zombie commit rejected)**; run deferred while lag is high; late event after day close |
 | 5 | HTTP API (`axum`) and OpenAPI, auth roles, idempotency store | OpenAPI contract tests; same key + same body replays; same key + different body gives `422`; concurrent same key gives `409`; two partial adjustments cannot exceed the remaining amount |
 | 6 | Metrics, health checks, alerts (file SLA, DLQ rate, consumer lag, watermark age, match-rate drop, open-exception amount) | `/metrics` scrape test; alert rules unit-tested |
 | 7 | Load and chaos: 5 M synthetic txns plus a 1 M-line file at 10× peak, with a broker restart, Postgres failover and consumer kills during the run | Lag stays under 60 s; groups close within the SLA; final state equals a run without faults (no lost or duplicated rows) |
