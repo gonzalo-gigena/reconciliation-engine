@@ -9,6 +9,12 @@ covers the overview and how to run the engine.
 
 ## Architecture
 
+How a settlement file flows through the engine:
+
+![Settlement file flow](docs/architecture.svg)
+
+Components and data stores:
+
 ```mermaid
 flowchart LR
     P[payments producer<br/>or recon simulate] -->|payments.events<br/>24 partitions| C[recon consume]
