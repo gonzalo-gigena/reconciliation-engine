@@ -9,11 +9,10 @@ covers the overview and how to run the engine.
 
 ## Architecture
 
-How a settlement file flows through the engine:
+Components, queues and data stores:
 
-![Settlement file flow](docs/architecture.svg)
+![Architecture](docs/architecture.svg)
 
-Components and data stores:
 
 ```mermaid
 flowchart LR

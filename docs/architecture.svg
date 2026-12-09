@@ -1,65 +1,103 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="270 24 1576 712" width="1576" height="712" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1960 920" width="1960" height="920" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <defs>
-    <marker id="a" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="16" markerHeight="16" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10z" fill="#9aa1a8"/></marker>
-    <marker id="r" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="16" markerHeight="16" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L10 5L0 10z" fill="#e88a7a"/></marker>
+    <marker id="a" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9aa1a8"/></marker>
   </defs>
   <style>
     .b{fill:#1a1d21;stroke:#5a6067;stroke-width:2}
+    .k{fill:#2a2140;stroke:#a68ae0;stroke-width:2}
     .t{fill:#eef0f2;font-size:22px;font-weight:600;text-anchor:middle;dominant-baseline:middle}
-    .s{fill:#aab1b8;font-size:20px;text-anchor:middle;dominant-baseline:middle}
-    .l{fill:#aab1b8;font-size:20px;dominant-baseline:middle}
+    .m{fill:#eef0f2;font-size:19px;font-weight:600;text-anchor:middle;dominant-baseline:middle;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+    .s{fill:#aab1b8;font-size:18px;text-anchor:middle;dominant-baseline:middle}
+    .h{fill:#7d858d;font-size:16px;font-weight:600;letter-spacing:1.5px;text-anchor:middle}
+    .g{fill:#c9ced3;font-size:19px;dominant-baseline:middle}
     .e{stroke:#9aa1a8;stroke-width:2.5;fill:none;marker-end:url(#a)}
   </style>
-  <rect x="271" y="25" width="1574" height="710" rx="12" fill="#1f2328" stroke="#3a3f45" stroke-width="2"/>
+  <rect x="1" y="1" width="1958" height="918" rx="12" fill="#1f2328" stroke="#3a3f45" stroke-width="2"/>
 
-  <!-- top branches -->
-  <rect class="b" x="918" y="69" width="260" height="68" rx="8" fill="#111316"/>
-  <text class="t" x="1048" y="103" font-weight="500">Skip the file</text>
-  <rect x="1520" y="69" width="260" height="68" rx="8" fill="#3a2222" stroke="#e88a7a" stroke-width="2"/>
-  <text class="t" x="1650" y="103" font-weight="500">Reject + alert</text>
+  <!-- column headers -->
+  <text class="h" x="150" y="50">SOURCES</text>
+  <text class="h" x="410" y="50">KAFKA</text>
+  <text class="h" x="685" y="50">RECON PROCESSES</text>
+  <text class="h" x="1025" y="50">POSTGRES</text>
+  <text class="h" x="1330" y="545">PUBLISH</text>
+  <text class="h" x="1590" y="545">KAFKA</text>
+  <text class="h" x="1845" y="545">CONSUMERS</text>
 
-  <!-- row 1 -->
-  <rect class="b" x="316" y="210" width="260" height="100" rx="8"/>
-  <text class="t" x="446" y="245">Provider file</text><text class="s" x="446" y="281">arrives once a day</text>
-  <rect class="b" x="617" y="210" width="260" height="100" rx="8"/>
-  <text class="t" x="747" y="245">1 · Store original</text><text class="s" x="747" y="281">untouched copy</text>
-  <rect class="b" x="918" y="210" width="260" height="100" rx="8"/>
-  <text class="t" x="1048" y="245">2 · Seen before?</text><text class="s" x="1048" y="281">fingerprint check</text>
-  <rect class="b" x="1219" y="210" width="260" height="100" rx="8"/>
-  <text class="t" x="1349" y="245">3 · Read in chunks</text><text class="s" x="1349" y="281">bookmark after each</text>
-  <rect class="b" x="1520" y="210" width="260" height="100" rx="8"/>
-  <text class="t" x="1650" y="245">4 · Totals match?</text><text class="s" x="1650" y="281">vs. the trailer line</text>
+  <!-- sources -->
+  <rect class="b" x="40" y="90" width="220" height="90" rx="8"/>
+  <text class="t" x="150" y="120">Payments service</text><text class="s" x="150" y="155">or recon simulate</text>
+  <rect class="b" x="40" y="260" width="220" height="90" rx="8"/>
+  <text class="t" x="150" y="290">Settlement file</text><text class="s" x="150" y="325">from provider, daily</text>
+  <rect class="b" x="40" y="600" width="220" height="90" rx="8"/>
+  <text class="t" x="150" y="630">Ops team</text><text class="s" x="150" y="665">HTTP + Prometheus</text>
 
-  <!-- row 2 -->
-  <rect class="b" x="316" y="370" width="220" height="240" rx="8"/>
-  <text class="t" x="426" y="458">9 · Ledger</text><text class="s" x="426" y="493">+ audit trail</text><text class="s" x="426" y="523">(rule + version)</text>
-  <rect x="838" y="370" width="260" height="80" rx="8" fill="#1f3324" stroke="#7cc68a" stroke-width="2"/>
-  <text class="t" x="968" y="411">Paired</text>
-  <rect x="1219" y="430" width="260" height="100" rx="8" fill="#1d2a3d" stroke="#7aa7e0" stroke-width="2"/>
-  <text class="t" x="1349" y="465">6 · Match in rounds</text><text class="s" x="1349" y="501">strictest rule first</text>
-  <rect class="b" x="1520" y="430" width="260" height="100" rx="8"/>
-  <text class="t" x="1650" y="465">5 · Normalize</text><text class="s" x="1650" y="501">one common format</text>
-  <rect class="b" x="577" y="510" width="220" height="100" rx="8"/>
-  <text class="t" x="687" y="545">8 · Adjustment</text><text class="s" x="687" y="581">never an edit</text>
-  <rect x="838" y="510" width="260" height="100" rx="8" fill="#33291a" stroke="#d9b45a" stroke-width="2"/>
-  <text class="t" x="968" y="545">7 · Exceptions</text><text class="s" x="968" y="581">each with a reason</text>
+  <!-- kafka in + raw store -->
+  <rect class="k" x="300" y="90" width="220" height="90" rx="8"/>
+  <text class="m" x="410" y="122" style="font-size:17px">payments.events</text><text class="s" x="410" y="155">24 partitions</text>
+  <rect class="b" x="300" y="390" width="220" height="90" rx="8"/>
+  <text class="t" x="410" y="420">Raw store</text><text class="s" x="410" y="455">untouched file copy</text>
+
+  <!-- processes -->
+  <rect class="b" x="570" y="80" width="230" height="110" rx="8"/>
+  <text class="t" x="685" y="110">recon consume</text><text class="s" x="685" y="142">validate · dedupe · batch</text><text class="s" x="685" y="166">invalid → DLQ (outbox)</text>
+  <rect class="b" x="570" y="260" width="230" height="90" rx="8"/>
+  <text class="t" x="685" y="290">recon ingest</text><text class="s" x="685" y="325">sha256 · chunks · trailer</text>
+  <rect x="570" y="420" width="230" height="110" rx="8" fill="#1d2a3d" stroke="#7aa7e0" stroke-width="2"/>
+  <text class="t" x="685" y="450">recon worker</text><text class="s" x="685" y="482">match rules R1–R4</text><text class="s" x="685" y="506">lease + fencing token</text>
+  <rect class="b" x="570" y="600" width="230" height="90" rx="8"/>
+  <text class="t" x="685" y="630">recon serve</text><text class="s" x="685" y="665">/api/v1 · /metrics</text>
+  <rect class="b" x="570" y="770" width="230" height="90" rx="8"/>
+  <text class="t" x="685" y="800">recon close</text><text class="s" x="685" y="835">finalize the day</text>
+
+  <!-- postgres -->
+  <rect x="860" y="65" width="330" height="815" rx="12" fill="#182230" stroke="#5b7fb0" stroke-width="2" stroke-dasharray="8 6"/>
+  <rect class="b" x="880" y="80" width="290" height="120" rx="8"/>
+  <text class="t" x="1025" y="110">Events</text><text class="s" x="1025" y="144">transactions · pending_events</text><text class="s" x="1025" y="170">processed_events · watermarks</text>
+  <rect class="b" x="880" y="250" width="290" height="110" rx="8"/>
+  <text class="t" x="1025" y="280">Settlement lines</text><text class="s" x="1025" y="312">source_files · settlement_lines</text><text class="s" x="1025" y="336">rejected_lines</text>
+  <rect class="b" x="880" y="415" width="290" height="120" rx="8"/>
+  <text class="t" x="1025" y="445">Results</text><text class="s" x="1025" y="479">runs · matches</text><text class="s" x="1025" y="505">exceptions · adjustments</text>
+  <rect x="880" y="640" width="290" height="110" rx="8" fill="#33291a" stroke="#d9b45a" stroke-width="2"/>
+  <text class="t" x="1025" y="672">Outbox</text><text class="s" x="1025" y="706">DLQ · adjustments</text><text class="s" x="1025" y="730">day-closed</text>
+
+  <!-- relay + kafka out + consumers -->
+  <rect class="b" x="1240" y="650" width="180" height="90" rx="8"/>
+  <text class="t" x="1330" y="680">recon relay</text><text class="s" x="1330" y="715">at-least-once</text>
+  <rect class="k" x="1460" y="565" width="260" height="60" rx="8"/><text class="m" x="1590" y="595" style="font-size:17px">payments.events.dlq</text>
+  <rect class="k" x="1460" y="665" width="260" height="60" rx="8"/><text class="m" x="1590" y="695" style="font-size:15px">recon.ledger-adjustments</text>
+  <rect class="k" x="1460" y="765" width="260" height="60" rx="8"/><text class="m" x="1590" y="795" style="font-size:17px">recon.day-closed</text>
+  <rect x="1770" y="565" width="150" height="60" rx="8" fill="#1f3324" stroke="#7cc68a" stroke-width="2"/><text class="t" x="1845" y="595" style="font-size:20px">Ops / redrive</text>
+  <rect x="1770" y="665" width="150" height="60" rx="8" fill="#1f3324" stroke="#7cc68a" stroke-width="2"/><text class="t" x="1845" y="695" style="font-size:20px">Ledger</text>
+  <rect x="1770" y="765" width="150" height="60" rx="8" fill="#1f3324" stroke="#7cc68a" stroke-width="2"/><text class="t" x="1845" y="795" style="font-size:20px">Payouts</text>
+
+  <!-- guarantees -->
+  <rect x="1240" y="80" width="680" height="400" rx="8" fill="none" stroke="#7a8188" stroke-width="2" stroke-dasharray="8 6"/>
+  <text class="h" x="1580" y="118">GUARANTEES</text>
+  <text class="g" x="1270" y="165">• Kafka offset committed only after the DB transaction</text>
+  <text class="g" x="1270" y="210">• Duplicates dropped; early refunds parked until capture</text>
+  <text class="g" x="1270" y="255">• Ingest resumes from its last chunk; trailer must match</text>
+  <text class="g" x="1270" y="300">• Each run writes its results in one fenced transaction</text>
+  <text class="g" x="1270" y="345">• Matcher never guesses: leftovers become exceptions</text>
+  <text class="g" x="1270" y="390">• Adjustments, never edits; outbox for every Kafka write</text>
+  <text class="g" x="1270" y="435">• recon maintain (daily cleanup) · recon redrive (DLQ)</text>
 
   <!-- arrows -->
-  <path class="e" d="M577 260H615"/>
-  <path class="e" d="M878 260H916"/>
-  <path class="e" d="M1179 260H1217"/><text class="l" x="1186" y="236">no</text>
-  <path class="e" d="M1480 260H1518"/>
-  <path class="e" d="M1048 209V139"/><text class="l" x="1064" y="175">yes</text>
-  <path d="M1650 209V139" stroke="#e88a7a" stroke-width="2.5" marker-end="url(#r)"/><text class="l" x="1666" y="175">no</text>
-  <path class="e" d="M1650 311V428"/><text class="l" x="1666" y="372">yes</text>
-  <path class="e" d="M1519 480H1481"/>
-  <path class="e" d="M1218 460L1100 416"/><text class="l" x="1119" y="395">matched</text>
-  <path class="e" d="M1218 500L1100 554"/><text class="l" x="1130" y="580">left over</text>
-  <path class="e" d="M837 410H538"/><text class="s" x="688" y="389">saved with its rule</text>
-  <path class="e" d="M837 560H799"/>
-  <path class="e" d="M576 560H538"/>
-
-  <!-- footer -->
-  <rect x="316" y="642" width="1464" height="52" rx="8" fill="none" stroke="#7a8188" stroke-width="2" stroke-dasharray="8 6"/>
-  <text class="s" x="1048" y="669">10 · Metrics and alerts watch every step: file arrival, match rate, open exceptions</text>
+  <path class="e" d="M260 135H298"/>
+  <path class="e" d="M520 135H568"/>
+  <path class="e" d="M800 140H878"/>
+  <path class="e" d="M260 305H568"/><text class="s" x="415" y="290" style="font-size:16px">POST /files</text>
+  <path class="e" d="M600 350V370H410V388"/>
+  <path class="e" d="M800 305H878"/>
+  <path class="e" d="M800 475H878" marker-start="url(#a)"/>
+  <path class="e" d="M260 645H568"/>
+  <path class="e" d="M800 625H835V520H878" marker-start="url(#a)"/>
+  <path class="e" d="M800 670H878"/>
+  <path class="e" d="M800 815H840V730H878"/>
+  <path class="e" d="M1170 695H1238"/>
+  <path class="e" d="M1420 695H1440V595H1458"/>
+  <path class="e" d="M1420 695H1458"/>
+  <path class="e" d="M1440 695V795H1458"/>
+  <path class="e" d="M1720 595H1768"/>
+  <path class="e" d="M1720 695H1768"/>
+  <path class="e" d="M1720 795H1768"/>
 </svg>
